@@ -2487,6 +2487,9 @@ app.post('/api/safety-findings', async (req, res) => {
 
     const isRecommend = data.category === 'RECOMMEND';
     const defaultStatus = isRecommend ? 'PENDING_ACTION' : 'COMMENDED';
+    const normalizedSubType = (data.sub_type === 'NEAR_MISS' || data.sub_type === 'ACCIDENT')
+      ? 'UNSAFE_CONDITION'
+      : data.sub_type;
 
     await query(`
       INSERT INTO dbo.safety_findings (
@@ -2502,7 +2505,7 @@ app.post('/api/safety-findings', async (req, res) => {
       id,
       patrol_id: data.patrol_id,
       category: data.category,
-      sub_type: data.sub_type || (isRecommend ? 'NEAR_MISS' : 'GOOD_PRACTICE'),
+      sub_type: normalizedSubType || (isRecommend ? 'UNSAFE_CONDITION' : 'GOOD_PRACTICE'),
       location: data.location || '',
       description: data.description || '',
       recommendation: data.recommendation || '',
@@ -2628,6 +2631,10 @@ app.put('/api/safety-findings/:id', async (req, res) => {
     const { category, sub_type, location, description, recommendation, photo_url, responsible_area } = req.body;
     const now = new Date().toISOString();
 
+    const normalizedSubType = (sub_type === 'NEAR_MISS' || sub_type === 'ACCIDENT')
+      ? 'UNSAFE_CONDITION'
+      : sub_type;
+
     const hasResponsibleArea = responsible_area !== undefined ? 1 : 0;
     const responsibleAreaVal = responsible_area ? responsible_area.trim() : null;
 
@@ -2645,7 +2652,7 @@ app.put('/api/safety-findings/:id', async (req, res) => {
     `, {
       id,
       category,
-      sub_type,
+      sub_type: normalizedSubType,
       location,
       description,
       recommendation,

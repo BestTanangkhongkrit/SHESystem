@@ -250,7 +250,7 @@ BEGIN
         id VARCHAR(50) NOT NULL PRIMARY KEY,
         patrol_id VARCHAR(50) NOT NULL,
         category VARCHAR(50) NOT NULL,             -- 'RECOMMEND', 'COMMEND'
-        sub_type VARCHAR(50) NULL,                 -- 'NEAR_MISS', 'ACCIDENT', 'UNSAFE_CONDITION', 'UNSAFE_ACT', 'GOOD_PRACTICE'
+        sub_type VARCHAR(50) NULL,                 -- 'UNSAFE_CONDITION', 'UNSAFE_ACT', 'GOOD_PRACTICE'
         location NVARCHAR(255) NOT NULL,
         description NVARCHAR(MAX) NOT NULL,
         recommendation NVARCHAR(MAX) NULL,

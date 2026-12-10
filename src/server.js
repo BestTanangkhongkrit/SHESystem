@@ -956,6 +956,24 @@ app.delete('/api/users/:id', async (req, res) => {
 // ==========================================
 // 5. Equipment Management Endpoints
 // ==========================================
+async function requireP3OrAbove(req, res) {
+  const userId = req.headers['x-user-id'] || req.body?.user_id || req.body?.cleared_by_id || null;
+  if (!userId) {
+    res.status(403).json({ error: 'ไม่มีสิทธิ์ดำเนินการ (เฉพาะสิทธิ์ P3 ขึ้นไปเท่านั้น)' });
+    return null;
+  }
+  const userRes = await query(
+    'SELECT TOP 1 id, username, full_name, role, status FROM dbo.users WHERE id = @userId',
+    { userId: String(userId) }
+  );
+  const actor = userRes.recordset?.[0];
+  if (!actor || actor.status !== 'approved' || (actor.role !== 'P3' && actor.role !== 'P4')) {
+    res.status(403).json({ error: 'ฟังก์ชันนี้สงวนไว้สำหรับผู้ใช้สิทธิ์ P3 ขึ้นไปเท่านั้น' });
+    return null;
+  }
+  return actor;
+}
+
 let lastEquipmentResetCheckMonth = '';
 let lastEquipmentResetCheckTime = 0;
 
@@ -1139,6 +1157,17 @@ app.put('/api/equipment/:id', async (req, res) => {
     const data = req.body;
     const now = new Date().toISOString();
 
+    let normalizedUsageStatus = null;
+    if (data.usage_status !== undefined && data.usage_status !== null) {
+      normalizedUsageStatus = data.usage_status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+      const eqRes = await query('SELECT TOP 1 usage_status FROM dbo.equipment WHERE id = @id', { id });
+      const currentUsageStatus = eqRes.recordset?.[0]?.usage_status || 'ACTIVE';
+      if (normalizedUsageStatus !== currentUsageStatus) {
+        const actor = await requireP3OrAbove(req, res);
+        if (!actor) return;
+      }
+    }
+
     await query(`
       UPDATE dbo.equipment SET
         category = COALESCE(@category, category),
@@ -1159,7 +1188,7 @@ app.put('/api/equipment/:id', async (req, res) => {
       inspection_sheet_photo: data.inspection_sheet_photo || null,
       location_photo: data.location_photo || null,
       responsible_person: data.responsible_person !== undefined ? data.responsible_person : null,
-      usage_status: data.usage_status !== undefined ? data.usage_status : null,
+      usage_status: normalizedUsageStatus,
       now,
       id
     });
@@ -1173,6 +1202,9 @@ app.put('/api/equipment/:id', async (req, res) => {
 
 app.put('/api/equipment/:id/usage-status', async (req, res) => {
   try {
+    const actor = await requireP3OrAbove(req, res);
+    if (!actor) return;
+
     const { id } = req.params;
     const { usage_status } = req.body;
     const now = new Date().toISOString();
@@ -1219,6 +1251,58 @@ app.post('/api/equipment/:id/resolve-defect', async (req, res) => {
 
     apiCache.invalidate('equipment');
     res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/equipment/:id/clear-defect', async (req, res) => {
+  try {
+    const actor = await requireP3OrAbove(req, res);
+    if (!actor) return;
+
+    const { id } = req.params;
+    const eqRes = await query('SELECT TOP 1 id, code FROM dbo.equipment WHERE id = @id', { id });
+    if (!eqRes.recordset || eqRes.recordset.length === 0) {
+      return res.status(404).json({ error: 'ไม่พบข้อมูลอุปกรณ์' });
+    }
+
+    const now = new Date().toISOString();
+    const resolvedBy = (actor.full_name && actor.full_name.trim())
+      ? actor.full_name.trim()
+      : (actor.username || req.body?.cleared_by_name || 'Admin (P3+)');
+
+    await query(`
+      UPDATE dbo.equipment SET
+        ready_status = 'READY',
+        defect_status = 'NORMAL',
+        defect_notes = '',
+        defect_photo = NULL,
+        updated_at = @now
+      WHERE id = @id
+    `, { now, id });
+
+    await query(`
+      UPDATE dbo.inspections SET
+        ready_status = 'READY',
+        defect_resolved = 1,
+        resolved_at = @now,
+        resolved_by = @resolvedBy
+      WHERE equipment_id = @id
+        AND is_abnormal = 1
+        AND (defect_resolved = 0 OR defect_resolved IS NULL)
+    `, { now, resolvedBy, id });
+
+    apiCache.invalidate('equipment');
+    apiCache.invalidate('inspections');
+
+    res.json({
+      success: true,
+      defect_status: 'NORMAL',
+      ready_status: 'READY',
+      resolved_by: resolvedBy,
+      cleared_at: now
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

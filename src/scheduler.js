@@ -40,32 +40,97 @@ export function getThaiTime(date = new Date()) {
   };
 }
 
+export function getPrevThaiMonthKey(thai) {
+  const prevYear = thai.month === 0 ? thai.year - 1 : thai.year;
+  const prevMonth = thai.month === 0 ? 11 : thai.month - 1;
+  return `${prevYear}-${String(prevMonth + 1).padStart(2, '0')}`;
+}
+
 /**
  * Self-healing monthly reset:
- * 1. Resets active equipment whose latest inspection is from a previous month (or has never been inspected)
- * 2. Sends monthly reminder notifications (P2, P3, P4) once per month (idempotent)
+ * 1. Snapshots monthly equipment usage_status (prev & current month) into dbo.equipment_monthly_status
+ * 2. Resets monthly equipment status (PENDING, READY, NORMAL) when entering a new month
+ * 3. Sends monthly reminder notifications (P2, P3, P4) once per month (idempotent)
  */
 export async function checkAndRunMonthlyReset(options = {}) {
   const { force = false } = options;
   const thai = getThaiTime();
+  const prevMonthKey = getPrevThaiMonthKey(thai);
 
   try {
+    // Preserve previous month & initialize current month usage status snapshot if table exists
+    try {
+      await query(`
+        INSERT INTO dbo.equipment_monthly_status (id, equipment_id, month_key, usage_status, updated_at)
+        SELECT
+          CONCAT(eq.id, '_', @prevMonthKey),
+          eq.id,
+          @prevMonthKey,
+          COALESCE(NULLIF(eq.usage_status, ''), 'ACTIVE'),
+          @now
+        FROM dbo.equipment eq
+        WHERE (eq.created_at IS NULL OR eq.created_at < @startOfMonth)
+          AND NOT EXISTS (
+            SELECT 1 FROM dbo.equipment_monthly_status ems
+            WHERE ems.equipment_id = eq.id AND ems.month_key = @prevMonthKey
+          );
+
+        INSERT INTO dbo.equipment_monthly_status (id, equipment_id, month_key, usage_status, updated_at)
+        SELECT
+          CONCAT(eq.id, '_', @currMonthKey),
+          eq.id,
+          @currMonthKey,
+          COALESCE(NULLIF(eq.usage_status, ''), 'ACTIVE'),
+          @now
+        FROM dbo.equipment eq
+        WHERE NOT EXISTS (
+          SELECT 1 FROM dbo.equipment_monthly_status ems
+          WHERE ems.equipment_id = eq.id AND ems.month_key = @currMonthKey
+        );
+      `, {
+        prevMonthKey,
+        currMonthKey: thai.monthKey,
+        startOfMonth: thai.startOfMonthIso,
+        now: thai.nowIso
+      });
+    } catch (snapErr) {
+      // Ignore if equipment_monthly_status table is not yet initialized
+    }
+
     let updateQuery;
     const params = { now: thai.nowIso, startOfMonth: thai.startOfMonthIso };
 
     if (force) {
       updateQuery = `
         UPDATE dbo.equipment
-        SET inspection_status = 'PENDING', updated_at = @now
+        SET inspection_status = 'PENDING',
+            ready_status = 'READY',
+            defect_status = 'NORMAL',
+            defect_notes = '',
+            defect_photo = NULL,
+            updated_at = @now
         WHERE usage_status = 'ACTIVE' OR usage_status IS NULL
       `;
     } else {
       updateQuery = `
         UPDATE dbo.equipment
-        SET inspection_status = 'PENDING', updated_at = @now
-        WHERE (usage_status = 'ACTIVE' OR usage_status IS NULL)
-          AND (inspection_status != 'PENDING' OR inspection_status IS NULL)
-          AND (latest_inspection_date IS NULL OR latest_inspection_date < @startOfMonth)
+        SET inspection_status = 'PENDING',
+            ready_status = 'READY',
+            defect_status = 'NORMAL',
+            defect_notes = '',
+            defect_photo = NULL,
+            updated_at = @now
+        WHERE (
+            (latest_inspection_date IS NOT NULL AND latest_inspection_date < @startOfMonth)
+            OR (latest_inspection_date IS NULL AND (updated_at IS NULL OR updated_at < @startOfMonth))
+          )
+          AND (
+            inspection_status != 'PENDING' OR inspection_status IS NULL
+            OR defect_status != 'NORMAL' OR defect_status IS NULL
+            OR ready_status != 'READY' OR ready_status IS NULL
+            OR (defect_notes IS NOT NULL AND defect_notes <> '')
+            OR defect_photo IS NOT NULL
+          )
       `;
     }
 

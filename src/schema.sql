@@ -370,3 +370,24 @@ BEGIN
     CREATE INDEX idx_checklist_type_order ON dbo.checklist_items (equipment_type, order_index);
 END;
 
+-- ===========================================================================
+-- 20. Equipment Monthly Usage Status (สถานะเปิด/ปิดใช้งานอุปกรณ์รายเดือน)
+-- ===========================================================================
+IF OBJECT_ID('dbo.equipment_monthly_status', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.equipment_monthly_status (
+        id VARCHAR(120) NOT NULL PRIMARY KEY,
+        equipment_id VARCHAR(50) NOT NULL,
+        month_key VARCHAR(7) NOT NULL,               -- 'YYYY-MM' in Thai Time (UTC+7)
+        usage_status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE', -- 'ACTIVE', 'INACTIVE'
+        updated_by_id VARCHAR(50) NULL,
+        updated_by_name NVARCHAR(255) NULL,
+        updated_at NVARCHAR(50) NOT NULL
+    );
+END;
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_equip_monthly_month_eq' AND object_id = OBJECT_ID('dbo.equipment_monthly_status'))
+BEGIN
+    CREATE UNIQUE INDEX idx_equip_monthly_month_eq ON dbo.equipment_monthly_status (month_key, equipment_id);
+END;
+

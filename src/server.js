@@ -974,6 +974,115 @@ async function requireP3OrAbove(req, res) {
   return actor;
 }
 
+let monthlyStatusTableReady = false;
+async function ensureEquipmentMonthlyTable() {
+  if (monthlyStatusTableReady) return;
+  try {
+    await query(`
+      IF OBJECT_ID('dbo.equipment_monthly_status', 'U') IS NULL
+      BEGIN
+        CREATE TABLE dbo.equipment_monthly_status (
+          id VARCHAR(120) NOT NULL PRIMARY KEY,
+          equipment_id VARCHAR(50) NOT NULL,
+          month_key VARCHAR(7) NOT NULL,
+          usage_status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+          updated_by_id VARCHAR(50) NULL,
+          updated_by_name NVARCHAR(255) NULL,
+          updated_at NVARCHAR(50) NOT NULL
+        );
+      END;
+      IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'idx_equip_monthly_month_eq' AND object_id = OBJECT_ID('dbo.equipment_monthly_status'))
+      BEGIN
+        CREATE UNIQUE INDEX idx_equip_monthly_month_eq ON dbo.equipment_monthly_status (month_key, equipment_id);
+      END;
+    `);
+    monthlyStatusTableReady = true;
+  } catch (err) {
+    // Allow fallback retry later if DB temporarily unavailable
+  }
+}
+
+function getThaiMonthKeyFromStr(dateStr) {
+  if (!dateStr) return null;
+  const d = new Date(dateStr);
+  if (isNaN(d.getTime())) return null;
+  return getThaiTime(d).monthKey;
+}
+
+function getMonthBoundsUtcIso(monthKey) {
+  const match = /^(\d{4})-(\d{2})$/.exec(String(monthKey || ''));
+  if (!match) return null;
+  const year = Number(match[1]);
+  const monthIdx = Number(match[2]) - 1;
+  if (monthIdx < 0 || monthIdx > 11) return null;
+  const startMs = Date.UTC(year, monthIdx, 1, 0, 0, 0) - 7 * 60 * 60 * 1000;
+  const endMs = Date.UTC(year, monthIdx + 1, 1, 0, 0, 0) - 7 * 60 * 60 * 1000;
+  return {
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(endMs).toISOString()
+  };
+}
+
+async function upsertEquipmentMonthlyStatus({ equipmentId, monthKey, usageStatus, actor, now }) {
+  await ensureEquipmentMonthlyTable();
+  const status = usageStatus === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+  const id = `${equipmentId}_${monthKey}`;
+  const actorId = actor?.id || null;
+  const actorName = (actor?.full_name && actor.full_name.trim()) ? actor.full_name.trim() : (actor?.username || null);
+  await query(`
+    IF EXISTS (SELECT 1 FROM dbo.equipment_monthly_status WHERE equipment_id = @equipmentId AND month_key = @monthKey)
+    BEGIN
+      UPDATE dbo.equipment_monthly_status
+      SET usage_status = @status,
+          updated_by_id = COALESCE(@actorId, updated_by_id),
+          updated_by_name = COALESCE(@actorName, updated_by_name),
+          updated_at = @now
+      WHERE equipment_id = @equipmentId AND month_key = @monthKey;
+    END
+    ELSE
+    BEGIN
+      INSERT INTO dbo.equipment_monthly_status (id, equipment_id, month_key, usage_status, updated_by_id, updated_by_name, updated_at)
+      VALUES (@id, @equipmentId, @monthKey, @status, @actorId, @actorName, @now);
+    END
+  `, { id, equipmentId, monthKey, status, actorId, actorName, now });
+}
+
+async function preservePastMonthsBeforeToggle({ equipmentId, prevUsageStatus, targetMonthKey, createdAt, now }) {
+  await ensureEquipmentMonthlyTable();
+  const createdMonthKey = getThaiMonthKeyFromStr(createdAt);
+  const inspMonthsRes = await query(`
+    SELECT DISTINCT LEFT(inspection_date, 13) AS dt_prefix
+    FROM dbo.inspections
+    WHERE inspection_date IS NOT NULL AND inspection_date <> ''
+  `);
+  const candidateMonths = new Set();
+  for (const row of inspMonthsRes.recordset || []) {
+    const mk = getThaiMonthKeyFromStr(`${row.dt_prefix}:00:00Z`) || getThaiMonthKeyFromStr(row.dt_prefix);
+    if (mk && mk < targetMonthKey && (!createdMonthKey || mk >= createdMonthKey)) {
+      candidateMonths.add(mk);
+    }
+  }
+  if (candidateMonths.size === 0) return;
+
+  const existingRes = await query(
+    'SELECT month_key FROM dbo.equipment_monthly_status WHERE equipment_id = @equipmentId',
+    { equipmentId }
+  );
+  const existingSet = new Set((existingRes.recordset || []).map(r => r.month_key));
+
+  for (const mk of candidateMonths) {
+    if (!existingSet.has(mk)) {
+      await upsertEquipmentMonthlyStatus({
+        equipmentId,
+        monthKey: mk,
+        usageStatus: prevUsageStatus,
+        actor: null,
+        now
+      });
+    }
+  }
+}
+
 let lastEquipmentResetCheckMonth = '';
 let lastEquipmentResetCheckTime = 0;
 
@@ -1093,6 +1202,7 @@ app.post('/api/equipment/bulk', async (req, res) => {
     }
 
     apiCache.invalidate('equipment');
+    apiCache.invalidate('equipment_monthly_status');
     res.json({ success: true, count: createdEquipment.length, equipment: createdEquipment });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1144,8 +1254,77 @@ app.post('/api/equipment', async (req, res) => {
       updated_at: now
     });
 
+    const thai = getThaiTime();
+    try {
+      await upsertEquipmentMonthlyStatus({
+        equipmentId: id,
+        monthKey: thai.monthKey,
+        usageStatus: data.usage_status || 'ACTIVE',
+        actor: null,
+        now
+      });
+    } catch (_) {}
+
     apiCache.invalidate('equipment');
+    apiCache.invalidate('equipment_monthly_status');
     res.json({ success: true, id, code, sequence_number: vacantSeq });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/equipment-monthly-status', async (req, res) => {
+  try {
+    await ensureEquipmentMonthlyTable();
+    const cached = apiCache.get('equipment_monthly_status');
+    if (cached) return res.json(cached);
+
+    const result = await query('SELECT * FROM dbo.equipment_monthly_status');
+    const responseData = { monthly_status: result.recordset || [] };
+    apiCache.set('equipment_monthly_status', responseData, 30);
+    res.json(responseData);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/equipment-monthly-status/bulk', async (req, res) => {
+  try {
+    const actor = await requireP3OrAbove(req, res);
+    if (!actor) return;
+
+    const { month_key, updates } = req.body;
+    if (!/^\d{4}-\d{2}$/.test(String(month_key || ''))) {
+      return res.status(400).json({ error: 'รูปแบบเดือนไม่ถูกต้อง (YYYY-MM)' });
+    }
+    if (!Array.isArray(updates) || updates.length === 0) {
+      return res.status(400).json({ error: 'ไม่มีรายการที่ต้องการอัปเดต' });
+    }
+
+    const now = new Date().toISOString();
+    const currentMonthKey = getThaiTime().monthKey;
+
+    for (const item of updates) {
+      if (!item?.equipment_id) continue;
+      const nextStatus = item.usage_status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+      await upsertEquipmentMonthlyStatus({
+        equipmentId: item.equipment_id,
+        monthKey: month_key,
+        usageStatus: nextStatus,
+        actor,
+        now
+      });
+      if (month_key === currentMonthKey) {
+        await query(
+          'UPDATE dbo.equipment SET usage_status = @status, updated_at = @now WHERE id = @id',
+          { status: nextStatus, now, id: item.equipment_id }
+        );
+      }
+    }
+
+    apiCache.invalidate('equipment');
+    apiCache.invalidate('equipment_monthly_status');
+    res.json({ success: true, month_key, count: updates.length });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1156,15 +1335,34 @@ app.put('/api/equipment/:id', async (req, res) => {
     const { id } = req.params;
     const data = req.body;
     const now = new Date().toISOString();
+    const currentMonthKey = getThaiTime().monthKey;
+    const targetMonthKey = /^\d{4}-\d{2}$/.test(String(data.month_key || '')) ? String(data.month_key) : currentMonthKey;
 
     let normalizedUsageStatus = null;
+    let shouldUpdateCurrentEquipmentUsage = false;
     if (data.usage_status !== undefined && data.usage_status !== null) {
       normalizedUsageStatus = data.usage_status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
-      const eqRes = await query('SELECT TOP 1 usage_status FROM dbo.equipment WHERE id = @id', { id });
+      const eqRes = await query('SELECT TOP 1 usage_status, created_at FROM dbo.equipment WHERE id = @id', { id });
       const currentUsageStatus = eqRes.recordset?.[0]?.usage_status || 'ACTIVE';
-      if (normalizedUsageStatus !== currentUsageStatus) {
+      const createdAt = eqRes.recordset?.[0]?.created_at || null;
+      if (normalizedUsageStatus !== currentUsageStatus || targetMonthKey !== currentMonthKey) {
         const actor = await requireP3OrAbove(req, res);
         if (!actor) return;
+        await preservePastMonthsBeforeToggle({
+          equipmentId: id,
+          prevUsageStatus: currentUsageStatus,
+          targetMonthKey,
+          createdAt,
+          now
+        });
+        await upsertEquipmentMonthlyStatus({
+          equipmentId: id,
+          monthKey: targetMonthKey,
+          usageStatus: normalizedUsageStatus,
+          actor,
+          now
+        });
+        shouldUpdateCurrentEquipmentUsage = targetMonthKey === currentMonthKey;
       }
     }
 
@@ -1188,12 +1386,13 @@ app.put('/api/equipment/:id', async (req, res) => {
       inspection_sheet_photo: data.inspection_sheet_photo || null,
       location_photo: data.location_photo || null,
       responsible_person: data.responsible_person !== undefined ? data.responsible_person : null,
-      usage_status: normalizedUsageStatus,
+      usage_status: shouldUpdateCurrentEquipmentUsage ? normalizedUsageStatus : null,
       now,
       id
     });
 
     apiCache.invalidate('equipment');
+    apiCache.invalidate('equipment_monthly_status');
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1206,17 +1405,46 @@ app.put('/api/equipment/:id/usage-status', async (req, res) => {
     if (!actor) return;
 
     const { id } = req.params;
-    const { usage_status } = req.body;
+    const { usage_status, month_key } = req.body;
     const now = new Date().toISOString();
     const status = usage_status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
-    await query(`
-      UPDATE dbo.equipment SET
-        usage_status = @status,
-        updated_at = @now
-      WHERE id = @id
-    `, { status, now, id });
+    const currentMonthKey = getThaiTime().monthKey;
+    const targetMonthKey = /^\d{4}-\d{2}$/.test(String(month_key || '')) ? String(month_key) : currentMonthKey;
+
+    const eqRes = await query('SELECT TOP 1 usage_status, created_at FROM dbo.equipment WHERE id = @id', { id });
+    if (!eqRes.recordset || eqRes.recordset.length === 0) {
+      return res.status(404).json({ error: 'ไม่พบข้อมูลอุปกรณ์' });
+    }
+    const prevUsageStatus = eqRes.recordset[0].usage_status || 'ACTIVE';
+    const createdAt = eqRes.recordset[0].created_at || null;
+
+    await preservePastMonthsBeforeToggle({
+      equipmentId: id,
+      prevUsageStatus,
+      targetMonthKey,
+      createdAt,
+      now
+    });
+    await upsertEquipmentMonthlyStatus({
+      equipmentId: id,
+      monthKey: targetMonthKey,
+      usageStatus: status,
+      actor,
+      now
+    });
+
+    if (targetMonthKey === currentMonthKey) {
+      await query(`
+        UPDATE dbo.equipment SET
+          usage_status = @status,
+          updated_at = @now
+        WHERE id = @id
+      `, { status, now, id });
+    }
+
     apiCache.invalidate('equipment');
-    res.json({ success: true, usage_status: status });
+    apiCache.invalidate('equipment_monthly_status');
+    res.json({ success: true, usage_status: status, month_key: targetMonthKey });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1226,7 +1454,12 @@ app.delete('/api/equipment/:id', async (req, res) => {
   try {
     const { id } = req.params;
     await query('DELETE FROM dbo.equipment WHERE id = @id', { id });
+    try {
+      await ensureEquipmentMonthlyTable();
+      await query('DELETE FROM dbo.equipment_monthly_status WHERE equipment_id = @id', { id });
+    } catch (_) {}
     apiCache.invalidate('equipment');
+    apiCache.invalidate('equipment_monthly_status');
     res.json({ success: true, message: 'ลบอุปกรณ์เรียบร้อยแล้ว เลขรหัสจะถูกนำกลับมาใช้ใหม่อัตโนมัติ' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1249,7 +1482,19 @@ app.post('/api/equipment/:id/resolve-defect', async (req, res) => {
       WHERE id = @id
     `, { defectNotes, now, id });
 
+    await query(`
+      UPDATE dbo.inspections SET
+        ready_status = 'READY',
+        defect_resolved = 1,
+        resolved_at = @now,
+        resolved_by = @resolverName
+      WHERE equipment_id = @id
+        AND is_abnormal = 1
+        AND (defect_resolved = 0 OR defect_resolved IS NULL)
+    `, { now, resolverName: resolver_name || 'ผู้ตรวจสอบ', id });
+
     apiCache.invalidate('equipment');
+    apiCache.invalidate('inspections');
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1262,36 +1507,101 @@ app.post('/api/equipment/:id/clear-defect', async (req, res) => {
     if (!actor) return;
 
     const { id } = req.params;
+    const { inspection_id, month_key } = req.body || {};
     const eqRes = await query('SELECT TOP 1 id, code FROM dbo.equipment WHERE id = @id', { id });
     if (!eqRes.recordset || eqRes.recordset.length === 0) {
       return res.status(404).json({ error: 'ไม่พบข้อมูลอุปกรณ์' });
     }
 
     const now = new Date().toISOString();
+    const thai = getThaiTime();
     const resolvedBy = (actor.full_name && actor.full_name.trim())
       ? actor.full_name.trim()
       : (actor.username || req.body?.cleared_by_name || 'Admin (P3+)');
 
-    await query(`
-      UPDATE dbo.equipment SET
-        ready_status = 'READY',
-        defect_status = 'NORMAL',
-        defect_notes = '',
-        defect_photo = NULL,
-        updated_at = @now
-      WHERE id = @id
-    `, { now, id });
+    if (inspection_id) {
+      const inspRes = await query(
+        'SELECT TOP 1 id, inspection_date FROM dbo.inspections WHERE id = @inspection_id AND equipment_id = @id',
+        { inspection_id, id }
+      );
+      const targetInsp = inspRes.recordset?.[0];
+      if (!targetInsp) {
+        return res.status(404).json({ error: 'ไม่พบประวัติการตรวจที่ต้องการล้างปัญหา' });
+      }
+      await query(`
+        UPDATE dbo.inspections SET
+          ready_status = 'READY',
+          is_abnormal = 0,
+          abnormal_description = '',
+          defect_resolved = 0,
+          resolved_at = NULL,
+          resolved_by = NULL
+        WHERE id = @inspection_id AND equipment_id = @id
+      `, { inspection_id, id });
 
-    await query(`
-      UPDATE dbo.inspections SET
-        ready_status = 'READY',
-        defect_resolved = 1,
-        resolved_at = @now,
-        resolved_by = @resolvedBy
-      WHERE equipment_id = @id
-        AND is_abnormal = 1
-        AND (defect_resolved = 0 OR defect_resolved IS NULL)
-    `, { now, resolvedBy, id });
+      const inspMonthKey = getThaiMonthKeyFromStr(targetInsp.inspection_date);
+      if (inspMonthKey === thai.monthKey) {
+        const remainingAbn = await query(`
+          SELECT TOP 1 id FROM dbo.inspections
+          WHERE equipment_id = @id AND inspection_date >= @startOfMonth AND is_abnormal = 1
+        `, { id, startOfMonth: thai.startOfMonthIso });
+        if (!remainingAbn.recordset || remainingAbn.recordset.length === 0) {
+          await query(`
+            UPDATE dbo.equipment SET
+              ready_status = 'READY',
+              defect_status = 'NORMAL',
+              defect_notes = '',
+              defect_photo = NULL,
+              updated_at = @now
+            WHERE id = @id
+          `, { now, id });
+        }
+      }
+    } else {
+      const bounds = month_key ? getMonthBoundsUtcIso(month_key) : null;
+      const shouldResetCurrentEq = !month_key || month_key === thai.monthKey;
+
+      if (shouldResetCurrentEq) {
+        await query(`
+          UPDATE dbo.equipment SET
+            ready_status = 'READY',
+            defect_status = 'NORMAL',
+            defect_notes = '',
+            defect_photo = NULL,
+            updated_at = @now
+          WHERE id = @id
+        `, { now, id });
+      }
+
+      if (bounds) {
+        await query(`
+          UPDATE dbo.inspections SET
+            ready_status = 'READY',
+            is_abnormal = 0,
+            abnormal_description = '',
+            defect_resolved = 0,
+            resolved_at = NULL,
+            resolved_by = NULL
+          WHERE equipment_id = @id
+            AND is_abnormal = 1
+            AND inspection_date >= @startIso
+            AND inspection_date < @endIso
+        `, { id, startIso: bounds.startIso, endIso: bounds.endIso });
+      } else {
+        await query(`
+          UPDATE dbo.inspections SET
+            ready_status = 'READY',
+            is_abnormal = 0,
+            abnormal_description = '',
+            defect_resolved = 0,
+            resolved_at = NULL,
+            resolved_by = NULL
+          WHERE equipment_id = @id
+            AND is_abnormal = 1
+            AND (inspection_date >= @startOfMonth OR defect_resolved = 0 OR defect_resolved IS NULL)
+        `, { id, startOfMonth: thai.startOfMonthIso });
+      }
+    }
 
     apiCache.invalidate('equipment');
     apiCache.invalidate('inspections');
@@ -1300,7 +1610,7 @@ app.post('/api/equipment/:id/clear-defect', async (req, res) => {
       success: true,
       defect_status: 'NORMAL',
       ready_status: 'READY',
-      resolved_by: resolvedBy,
+      cleared_by: resolvedBy,
       cleared_at: now
     });
   } catch (err) {
@@ -1520,7 +1830,8 @@ app.delete('/api/inspections/:id', async (req, res) => {
 app.post('/api/inspections/clear-month', async (req, res) => {
   try {
     const { equipment_id, year, month } = req.body;
-    const thai = getThaiTime();
+    const now = new Date();
+    const thai = getThaiTime(now);
     const targetYear = year !== undefined ? Number(year) : thai.year;
     const targetMonth = month !== undefined ? Number(month) : thai.month;
 
@@ -1529,6 +1840,7 @@ app.post('/api/inspections/clear-month', async (req, res) => {
     const endMs = Date.UTC(targetYear, targetMonth + 1, 1, 0, 0, 0) - 7 * 60 * 60 * 1000;
     const startDate = new Date(startMs).toISOString();
     const endDate = new Date(endMs).toISOString();
+    const isTargetCurrentMonth = targetYear === thai.year && targetMonth === thai.month;
 
     let deleteQuery = 'DELETE FROM dbo.inspections WHERE inspection_date >= @startDate AND inspection_date < @endDate';
     const params = { startDate, endDate };
@@ -1540,7 +1852,7 @@ app.post('/api/inspections/clear-month', async (req, res) => {
 
     const delRes = await query(deleteQuery, params);
 
-    // Reset equipment status to PENDING
+    // Reset equipment status to PENDING (and clear monthly defect state when clearing current month)
     if (equipment_id) {
       const prevLatest = await query(`
         SELECT TOP 1 inspection_date, inspector_name
@@ -1552,19 +1864,33 @@ app.post('/api/inspections/clear-month', async (req, res) => {
       const prev = prevLatest.recordset?.[0];
       await query(`
         UPDATE dbo.equipment SET
-          inspection_status = 'PENDING',
+          inspection_status = CASE WHEN @isCurrent = 1 THEN 'PENDING' ELSE inspection_status END,
+          ready_status = CASE WHEN @isCurrent = 1 THEN 'READY' ELSE ready_status END,
+          defect_status = CASE WHEN @isCurrent = 1 THEN 'NORMAL' ELSE defect_status END,
+          defect_notes = CASE WHEN @isCurrent = 1 THEN '' ELSE defect_notes END,
+          defect_photo = CASE WHEN @isCurrent = 1 THEN NULL ELSE defect_photo END,
           latest_inspection_date = @latestDate,
           latest_inspector = @latestInspector,
           updated_at = @now
         WHERE id = @equipment_id
       `, {
         equipment_id,
+        isCurrent: isTargetCurrentMonth ? 1 : 0,
         latestDate: prev ? prev.inspection_date : null,
         latestInspector: prev ? prev.inspector_name : null,
         now: now.toISOString()
       });
-    } else {
-      await query(`UPDATE dbo.equipment SET inspection_status = 'PENDING', updated_at = @now WHERE usage_status = 'ACTIVE' OR usage_status IS NULL`, {
+    } else if (isTargetCurrentMonth) {
+      await query(`
+        UPDATE dbo.equipment SET
+          inspection_status = 'PENDING',
+          ready_status = 'READY',
+          defect_status = 'NORMAL',
+          defect_notes = '',
+          defect_photo = NULL,
+          updated_at = @now
+        WHERE usage_status = 'ACTIVE' OR usage_status IS NULL
+      `, {
         now: now.toISOString()
       });
     }

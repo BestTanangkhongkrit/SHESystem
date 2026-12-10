@@ -1466,32 +1466,42 @@ app.delete('/api/equipment/:id', async (req, res) => {
   }
 });
 
+async function resolvePriorAbnormalInspections({ equipmentId, resolverName, now }) {
+  await query(`
+    UPDATE dbo.inspections SET
+      ready_status = 'READY',
+      defect_resolved = 1,
+      resolved_at = @now,
+      resolved_by = @resolverName
+    WHERE equipment_id = @id
+      AND is_abnormal = 1
+      AND (defect_resolved = 0 OR defect_resolved IS NULL)
+  `, { now, resolverName: resolverName || 'ผู้ตรวจสอบ', id: equipmentId });
+}
+
 app.post('/api/equipment/:id/resolve-defect', async (req, res) => {
   try {
     const { id } = req.params;
     const { notes, resolver_name } = req.body;
     const now = new Date().toISOString();
-    const defectNotes = `แก้ไขเรียบร้อยโดย ${resolver_name}: ${notes || 'ตรวจสอบและแก้ไขตามมาตรฐานแล้ว'}`;
+    const resolverDisplay = resolver_name || 'ผู้ตรวจสอบ';
+    const defectNotes = `แก้ไขเรียบร้อยโดย ${resolverDisplay}: ${notes || 'ตรวจสอบและแก้ไขตามมาตรฐานแล้ว'}`;
 
     await query(`
       UPDATE dbo.equipment SET
         ready_status = 'READY',
         defect_status = 'RESOLVED',
         defect_notes = @defectNotes,
+        defect_photo = NULL,
         updated_at = @now
       WHERE id = @id
     `, { defectNotes, now, id });
 
-    await query(`
-      UPDATE dbo.inspections SET
-        ready_status = 'READY',
-        defect_resolved = 1,
-        resolved_at = @now,
-        resolved_by = @resolverName
-      WHERE equipment_id = @id
-        AND is_abnormal = 1
-        AND (defect_resolved = 0 OR defect_resolved IS NULL)
-    `, { now, resolverName: resolver_name || 'ผู้ตรวจสอบ', id });
+    await resolvePriorAbnormalInspections({
+      equipmentId: id,
+      resolverName: resolverDisplay,
+      now
+    });
 
     apiCache.invalidate('equipment');
     apiCache.invalidate('inspections');
@@ -1543,7 +1553,9 @@ app.post('/api/equipment/:id/clear-defect', async (req, res) => {
       if (inspMonthKey === thai.monthKey) {
         const remainingAbn = await query(`
           SELECT TOP 1 id FROM dbo.inspections
-          WHERE equipment_id = @id AND inspection_date >= @startOfMonth AND is_abnormal = 1
+          WHERE equipment_id = @id
+            AND inspection_date >= @startOfMonth
+            AND (is_abnormal = 1 OR defect_resolved = 1)
         `, { id, startOfMonth: thai.startOfMonthIso });
         if (!remainingAbn.recordset || remainingAbn.recordset.length === 0) {
           await query(`
@@ -1583,7 +1595,7 @@ app.post('/api/equipment/:id/clear-defect', async (req, res) => {
             resolved_at = NULL,
             resolved_by = NULL
           WHERE equipment_id = @id
-            AND is_abnormal = 1
+            AND (is_abnormal = 1 OR defect_resolved = 1)
             AND inspection_date >= @startIso
             AND inspection_date < @endIso
         `, { id, startIso: bounds.startIso, endIso: bounds.endIso });
@@ -1597,7 +1609,7 @@ app.post('/api/equipment/:id/clear-defect', async (req, res) => {
             resolved_at = NULL,
             resolved_by = NULL
           WHERE equipment_id = @id
-            AND is_abnormal = 1
+            AND (is_abnormal = 1 OR defect_resolved = 1)
             AND (inspection_date >= @startOfMonth OR defect_resolved = 0 OR defect_resolved IS NULL)
         `, { id, startOfMonth: thai.startOfMonthIso });
       }
@@ -1651,22 +1663,32 @@ app.post('/api/inspections', async (req, res) => {
     const inspId = `insp_${Date.now()}`;
 
     const isAbnormal = data.is_abnormal ? 1 : 0;
-    const readyStatus = isAbnormal ? 'NOT_READY' : (data.ready_status || 'READY');
-    const defectStatus = isAbnormal ? 'DEFECT' : (data.defect_resolved ? 'RESOLVED' : 'NORMAL');
+    const isResolved = !isAbnormal && Boolean(data.defect_resolved);
+    const readyStatus = isAbnormal ? 'NOT_READY' : 'READY';
+    const defectStatus = isAbnormal ? 'DEFECT' : (isResolved ? 'RESOLVED' : 'NORMAL');
     const checklistStr = typeof data.checklist_results === 'string'
       ? data.checklist_results
       : JSON.stringify(data.checklist_results || {});
 
-    // Insert inspection record
+    const resolveDetailText = (data.resolve_notes || data.abnormal_description || '').trim() || 'ตรวจสอบและแก้ไขตามมาตรฐานแล้ว';
+    const formattedResolveNote = `แก้ไขเรียบร้อยโดย ${data.inspector_name || 'ผู้ตรวจสอบ'}: ${resolveDetailText}`;
+    const inspDescription = isAbnormal
+      ? (data.abnormal_description || '')
+      : (isResolved ? formattedResolveNote : '');
+    const defectNotes = isAbnormal
+      ? (data.abnormal_description || '')
+      : (isResolved ? formattedResolveNote : '');
+
+    // Insert inspection record atomically with resolution metadata when applicable
     await query(`
       INSERT INTO dbo.inspections (
         id, equipment_id, inspector_id, inspector_name, inspection_date,
         ready_status, checklist_results, inspection_photo, location_photo,
-        is_abnormal, abnormal_description, defect_resolved, created_at
+        is_abnormal, abnormal_description, defect_resolved, resolved_at, resolved_by, created_at
       ) VALUES (
         @id, @equipment_id, @inspector_id, @inspector_name, @inspection_date,
         @ready_status, @checklist_results, @inspection_photo, @location_photo,
-        @is_abnormal, @abnormal_description, @defect_resolved, @created_at
+        @is_abnormal, @abnormal_description, @defect_resolved, @resolved_at, @resolved_by, @created_at
       )
     `, {
       id: inspId,
@@ -1679,35 +1701,69 @@ app.post('/api/inspections', async (req, res) => {
       inspection_photo: data.inspection_photo || '',
       location_photo: data.location_photo || '',
       is_abnormal: isAbnormal,
-      abnormal_description: data.abnormal_description || '',
-      defect_resolved: data.defect_resolved ? 1 : 0,
+      abnormal_description: inspDescription,
+      defect_resolved: isResolved ? 1 : 0,
+      resolved_at: isResolved ? now : null,
+      resolved_by: isResolved ? (data.inspector_name || 'ผู้ตรวจสอบ') : null,
       created_at: now
     });
 
-    // Update equipment
-    const defectNotes = data.abnormal_description || (defectStatus === 'RESOLVED' ? 'ปัญหาได้รับการแก้ไขเรียบร้อยแล้ว' : '');
-    await query(`
-      UPDATE dbo.equipment SET
-        ready_status = @readyStatus,
-        inspection_status = 'INSPECTED',
-        latest_inspector = @inspector_name,
-        latest_inspection_date = @now,
-        defect_status = @defectStatus,
-        defect_notes = @defectNotes,
-        inspection_sheet_photo = COALESCE(@inspection_photo, inspection_sheet_photo),
-        defect_photo = COALESCE(@defect_photo, defect_photo),
-        updated_at = @now
-      WHERE id = @equipment_id
-    `, {
-      readyStatus,
-      inspector_name: data.inspector_name,
-      now,
-      defectStatus,
-      defectNotes,
-      inspection_photo: data.inspection_photo || null,
-      defect_photo: (isAbnormal && data.inspection_photo) ? data.inspection_photo : null,
-      equipment_id: data.equipment_id
-    });
+    if (isResolved) {
+      await resolvePriorAbnormalInspections({
+        equipmentId: data.equipment_id,
+        resolverName: data.inspector_name || 'ผู้ตรวจสอบ',
+        now
+      });
+    }
+
+    // Update equipment cleanly (clear stale defect_photo when NOT abnormal)
+    const defectPhotoToSave = isAbnormal ? (data.defect_photo || data.inspection_photo || null) : null;
+    if (isAbnormal) {
+      await query(`
+        UPDATE dbo.equipment SET
+          ready_status = @readyStatus,
+          inspection_status = 'INSPECTED',
+          latest_inspector = @inspector_name,
+          latest_inspection_date = @now,
+          defect_status = @defectStatus,
+          defect_notes = @defectNotes,
+          inspection_sheet_photo = COALESCE(@inspection_photo, inspection_sheet_photo),
+          defect_photo = COALESCE(@defect_photo, defect_photo),
+          updated_at = @now
+        WHERE id = @equipment_id
+      `, {
+        readyStatus,
+        inspector_name: data.inspector_name,
+        now,
+        defectStatus,
+        defectNotes,
+        inspection_photo: data.inspection_photo || null,
+        defect_photo: defectPhotoToSave,
+        equipment_id: data.equipment_id
+      });
+    } else {
+      await query(`
+        UPDATE dbo.equipment SET
+          ready_status = @readyStatus,
+          inspection_status = 'INSPECTED',
+          latest_inspector = @inspector_name,
+          latest_inspection_date = @now,
+          defect_status = @defectStatus,
+          defect_notes = @defectNotes,
+          inspection_sheet_photo = COALESCE(@inspection_photo, inspection_sheet_photo),
+          defect_photo = NULL,
+          updated_at = @now
+        WHERE id = @equipment_id
+      `, {
+        readyStatus,
+        inspector_name: data.inspector_name,
+        now,
+        defectStatus,
+        defectNotes,
+        inspection_photo: data.inspection_photo || null,
+        equipment_id: data.equipment_id
+      });
+    }
 
     // If abnormal, notify admins
     if (isAbnormal) {
